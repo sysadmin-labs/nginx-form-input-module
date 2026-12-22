@@ -583,8 +583,9 @@ Compatibility
 
 The module is kept working with the current nginx releases.  Before
 anything is pushed the test suite is run against the current mainline
-and stable releases, and against older ones down to 1.22, which is the
-oldest release it is checked on.
+and against 1.28.3, the last release of the previous stable line, which
+is the oldest release it is checked on.  The current stable line is not
+among them, for the reason that follows.
 
 One caveat, and it is not this module's doing: on the 1.30 stable line
 array-var-nginx-module and set-misc-nginx-module terminate the worker

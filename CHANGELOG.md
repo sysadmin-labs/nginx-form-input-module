@@ -60,6 +60,9 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- The README still said the suite runs against the current stable line
+  and down to 1.22.  The matrix is the current mainline and 1.28.3, and
+  the 1.30 stable line is left out on purpose; the section says so now.
 - CI: the Test::Nginx cache is now keyed by the Perl build, not just by
   the runner OS.  When the hosted image moved to Ubuntu 26.04 the cached
   `~/perl5` tree was restored against a new interpreter and every test
