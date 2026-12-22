@@ -203,14 +203,18 @@ longer type that merely begins with the same characters is not.
 Everything else passes through and the variable stays empty.
 
 An empty variable says less than it looks like: the field may be
-missing, or the request may not have been one this module reads at all.
-Nothing about that fails the request, so an empty value must not be read
-as "the client sent nothing" and must not stand in for a check.
+missing, sent empty, refused by one of the limits below, or the request
+may not have been one this module reads at all.  Nothing about that
+fails the request, so an empty value must not be read as "the client
+sent nothing" and must not stand in for a check.
+[$form_input_status](#form_input_status) says which of these it was.
 [form_input_multipart](#form_input_multipart) adds more ways for it to
 come out empty.
 
-If the field occurs more than once, the first occurrence wins.  Use
-`set_form_input_multi` to get all of them.
+If the field occurs more than once, the first occurrence wins, an empty
+one included, and that holds for both encodings.  Use
+`set_form_input_multi` to get all of them, or
+[form_input_strict](#form_input_strict) to refuse such a field.
 
 Field names are matched without regard to case, so `set_form_input $v
 data;` also reads a field sent as `DATA`.  This is what nginx itself
@@ -250,7 +254,9 @@ set_form_input_multi
 **phase:** *rewrite*
 
 Behaves like `set_form_input`, but collects every occurrence of the
-field instead of only the first one.  The note about `server` and `http`
+field instead of only the first one, in the order the client sent them
+and empty ones included.  A urlencoded body and a multipart one give the
+same array for the same fields.  The note about `server` and `http`
 blocks above applies here as well.
 
 The variable does not hold a string afterwards.  It carries an array
@@ -298,14 +304,16 @@ blindly.
 **The whole body ends up in memory.**  The module reads it before the
 rewrite phase ends, and multipart is what file uploads travel in.  nginx
 may write a large body to a temporary file first, but the module then
-reads that file back into a single allocation from the request pool, so
-`client_max_body_size` is what bounds the memory one request can take.
-Keep it small in a location that switches this on, or the uploads the
+reads that file back into a single allocation from the request pool.
+Without [form_input_max_body_size](#form_input_max_body_size) it is
+`client_max_body_size` that bounds the memory one request can take.  Set
+one of the two in a location that switches this on, or the uploads the
 switch was meant to accept will be held in memory one by one.
 
-Nothing bounds a single field either.  Whatever the part held is what
-the variable gets, which is worth knowing when the value travels on in a
-header through `proxy_set_header`.
+Nothing bounds a single field unless
+[form_input_max_field_size](#form_input_max_field_size) does.  Whatever
+the part held is what the variable gets, which is worth knowing when the
+value travels on in a header through `proxy_set_header`.
 
 Parts that name a file are skipped.  A part whose `Content-Disposition`
 carries a `filename` parameter, or the `filename*` that RFC 5987 spells
@@ -324,18 +332,204 @@ not to use one at all, but a form library that meets `base64` here
 decodes it and this module does not, so handing the value out would put
 two different answers in front of the same request.
 
+None of these skipped parts is a fault of the body, so none of them
+changes [$form_input_status](#form_input_status): a field that only
+came in a skipped part is `missing`.
+
 Nothing here fails a request.  A body that does not hold together, a
-content type that names no boundary, and one that names a boundary
-longer than the 70 characters RFC 2046 allows all end the same way: the
-variables stay empty and the request runs on.  The first two say so in
-the error log at `info` level, a body without a single delimiter says
-nothing at all.
+body without a single delimiter, a content type that names no boundary,
+and one that names a boundary longer than the 70 characters RFC 2046
+allows all end the same way: the variables stay empty, or keep what
+came before the fault, `$form_input_status` says `bad_multipart`, and
+the request runs on.  Each of them is logged at `info` level.
 
 Every one of these rules refuses rather than guesses, so where this
 module is unsure it hands out nothing while the application behind it
 may well read a field.  That is the safe direction for a value that
 travels on, and the wrong one for a value that is meant to hold a
 request back.  Do not build a gate out of it.
+
+form_input_max_body_size
+------------------------
+
+**syntax:** *form_input_max_body_size size*
+
+**default:** *form_input_max_body_size 0*
+
+**context:** *http, server, location*
+
+The largest request body the module parses, in bytes; the suffixes `k`
+and `m` work as everywhere in nginx.  `0` sets no bound, and then
+`client_max_body_size` is the only thing that limits the body, as it
+was before this directive existed.
+
+A larger body is not parsed.  Every variable stays empty and
+[$form_input_status](#form_input_status) says `too_large`.  Where the
+client announced the size in `Content-Length`, the module does not read
+the body at all: it stays for whatever handles the request, and a
+`proxy_pass` streams it on as it would in a location without this
+module.  A chunked body announces nothing, so nginx reads it in first,
+beyond `client_body_buffer_size` into a temporary file, and the module
+refuses to copy it back into memory once it knows the size.  Either
+way such a request costs no more memory than nginx's own buffers.
+
+`t/memory.t` measures it at the allocator: a body of 2000005 bytes
+behind `client_body_buffer_size 16k` is copied into one allocation of
+exactly that size without the limit, while with `64k` the largest
+allocation the request makes is 16384 bytes for a chunked body and
+14848 bytes for one with a `Content-Length`.
+
+The default is off because any finite value would turn a body that
+works today into empty variables after an upgrade.  Set it to what the
+forms of a location actually need, which is usually far below
+`client_max_body_size`, and above all where
+[form_input_multipart](#form_input_multipart) is on.
+
+form_input_max_fields
+---------------------
+
+**syntax:** *form_input_max_fields number*
+
+**default:** *form_input_max_fields 0*
+
+**context:** *http, server, location*
+
+The most fields a body may carry, `0` for no bound.  A field is one pair
+of a urlencoded body, `name=value` or a bare `name`, while the empty
+pairs between two ampersands in a row do not count.  In a multipart body
+it is one part, and parts that name a file or are skipped for another
+reason count as well.
+
+A body with more fields is refused as a whole: every variable stays
+empty and [$form_input_status](#form_input_status) says
+`too_many_fields`.  The count stops at the first field over the limit,
+so the work a client can cause here grows with the limit and not with
+the body.  In a multipart body it also stops at a fault, so a body that
+breaks before the limit is reached is `bad_multipart` instead.
+
+form_input_max_field_size
+-------------------------
+
+**syntax:** *form_input_max_field_size size*
+
+**default:** *form_input_max_field_size 0*
+
+**context:** *http, server, location*
+
+The longest value a variable receives, in bytes as the value stands in
+the body, `0` for no bound.  A urlencoded value is measured before any
+decoding, so `%41` counts as three bytes.
+
+A value over the limit leaves its variable empty and
+[$form_input_status](#form_input_status) says `field_too_long`.  It is
+a limit on what is handed out, not on the body: other fields of the
+same body are read normally, and fields nobody asks for and file parts
+are not measured at all.  `set_form_input` measures the occurrence it
+would hand out, the first; `set_form_input_multi` hands out an empty
+array as soon as one occurrence is too long.
+
+This is the bound to set where a field travels on in a header through
+`proxy_set_header`.
+
+form_input_strict
+-----------------
+
+**syntax:** *form_input_strict on | off*
+
+**default:** *form_input_strict off*
+
+**context:** *http, server, location*
+
+Reads only bodies that the module can read without a doubt.  Two things
+change when it is on.
+
+**A body with a fault hands out nothing.**  Without the switch a
+urlencoded body with a broken percent escape still hands out its values,
+and a multipart body that breaks in the middle still hands out the
+fields in front of the fault; `$form_input_status` says `bad_encoding`
+or `bad_multipart` either way.  With it every variable stays empty.
+
+**A field sent twice is refused.**  `set_form_input` leaves the variable
+empty and says `duplicate` when the field occurs more than once.  Names
+are compared the way they are matched, without regard to case, so the
+pair `DATA=a&data=b` from the note under
+[set_form_input](#set_form_input), where this module would see `a` and
+an application `b`, is refused instead of decided.  `set_form_input_multi`
+is not affected: collecting every occurrence is what it is for.
+
+The parts that [form_input_multipart](#form_input_multipart) skips are
+no fault, with or without the switch.  An application that decodes a
+`base64` part still sees a field there that this module reports as
+`missing`.
+
+Variables
+=========
+
+form_input_status
+-----------------
+
+What the last `set_form_input` or `set_form_input_multi` that ran for
+the request came to.  Every directive overwrites it, so a location that
+reads several fields copies it right behind the directive it belongs to:
+
+```nginx
+location /login {
+    set_form_input  $user;
+    set             $user_status $form_input_status;
+    set_form_input  $token;
+    set             $token_status $form_input_status;
+    ...
+}
+```
+
+It takes one of these values:
+
+* `none`: the module did not read this request.  It was not a POST or
+a PUT, the content type is not one the module reads, or it is multipart
+and [form_input_multipart](#form_input_multipart) is off.  No directive
+has run yet, or none is in the location.
+
+* `ok`: the field is there and has a value.  For
+`set_form_input_multi` at least one occurrence has one.
+
+* `empty`: the field is there and was sent empty, `name=` or a part
+without content.  For `set_form_input_multi` every occurrence was empty.
+
+* `missing`: the body has no such field.  A bare `name` without an
+equals sign is no field with a value, so it is `missing` as well.
+
+* `too_large`: the body is over
+[form_input_max_body_size](#form_input_max_body_size).
+
+* `too_many_fields`: the body has more fields than
+[form_input_max_fields](#form_input_max_fields) allows.
+
+* `field_too_long`: the value is over
+[form_input_max_field_size](#form_input_max_field_size).
+
+* `bad_encoding`: a percent sign somewhere in a urlencoded body is not
+followed by two hex digits.  Without
+[form_input_strict](#form_input_strict) the value is handed out as it
+always was, so this one can come with a value.
+
+* `bad_multipart`: the multipart body does not hold together, has no
+delimiter at all, or the content type names no usable boundary.
+Without strict mode the fields in front of the fault are handed out, so
+this one can come with a value as well.
+
+* `duplicate`: only in strict mode, see there.
+
+`too_large`, `too_many_fields`, `bad_encoding` and `bad_multipart`
+concern the body and hold for every directive alike; `field_too_long`
+and `duplicate` concern the one field.  Where more than one applies, the first in this order wins:
+`too_large`, `too_many_fields`, in strict mode `bad_encoding` and
+`bad_multipart`, then `duplicate`, `field_too_long`, outside strict mode
+`bad_encoding` and `bad_multipart`, and only then `missing`, `empty` and
+`ok`.
+
+The limit directives and this variable only do something in a location
+that names `set_form_input` or `set_form_input_multi`.  The variable
+exists everywhere and says `none` there.
 
 Limitations
 ===========
@@ -368,7 +562,14 @@ through it.
 * A location that names a directive reads the whole request body before
 the rewrite phase finishes.  That is what the module is for, but it also
 means `proxy_request_buffering off` no longer gets a location anything:
-the body is already on hand before the upstream is contacted.
+the body is already on hand before the upstream is contacted.  The one
+exception is a body over
+[form_input_max_body_size](#form_input_max_body_size) that announces
+its size, which is left unread.
+
+* The body is parsed as a whole and in memory, not field by field as it
+arrives.  The limits above bound what that can cost, they do not change
+how it is done.
 
 Request bodies that nginx writes to a temporary file, which happens as
 soon as they exceed `client_body_buffer_size`, are read back from that

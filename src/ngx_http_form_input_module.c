@@ -32,6 +32,37 @@
 /* RFC 2046 gives the boundary 1 to 70 characters */
 #define form_boundary_max 70
 
+#define ngx_http_form_input_hex(c)                                            \
+    (((c) >= '0' && (c) <= '9') || ((c) >= 'a' && (c) <= 'f')                 \
+     || ((c) >= 'A' && (c) <= 'F'))
+
+
+/* what $form_input_status says, in the order of the names below */
+#define NGX_HTTP_FORM_INPUT_NONE             0
+#define NGX_HTTP_FORM_INPUT_OK               1
+#define NGX_HTTP_FORM_INPUT_EMPTY            2
+#define NGX_HTTP_FORM_INPUT_MISSING          3
+#define NGX_HTTP_FORM_INPUT_TOO_LARGE        4
+#define NGX_HTTP_FORM_INPUT_TOO_MANY_FIELDS  5
+#define NGX_HTTP_FORM_INPUT_FIELD_TOO_LONG   6
+#define NGX_HTTP_FORM_INPUT_BAD_ENCODING     7
+#define NGX_HTTP_FORM_INPUT_BAD_MULTIPART    8
+#define NGX_HTTP_FORM_INPUT_DUPLICATE        9
+
+
+static ngx_str_t  ngx_http_form_input_status_names[] = {
+    ngx_string("none"),
+    ngx_string("ok"),
+    ngx_string("empty"),
+    ngx_string("missing"),
+    ngx_string("too_large"),
+    ngx_string("too_many_fields"),
+    ngx_string("field_too_long"),
+    ngx_string("bad_encoding"),
+    ngx_string("bad_multipart"),
+    ngx_string("duplicate")
+};
+
 
 typedef struct {
     unsigned        used;  /* :1 */
@@ -41,6 +72,10 @@ typedef struct {
 typedef struct {
     ngx_flag_t      used;
     ngx_flag_t      multipart;
+    ngx_flag_t      strict;
+    size_t          max_body_size;
+    size_t          max_field_size;
+    ngx_int_t       max_fields;
 } ngx_http_form_input_loc_conf_t;
 
 
@@ -49,16 +84,20 @@ typedef struct {
     unsigned          waiting_more_body:1;
     unsigned          body_read:1;
     unsigned          multipart:1;
+    ngx_uint_t        body_status; /* what the body as a whole came to */
+    ngx_uint_t        status;      /* what the last directive came to */
     ngx_str_t         body;
     ngx_str_t         delimiter;   /* CRLF, two dashes, the boundary */
 } ngx_http_form_input_ctx_t;
 
 
-/* walks the parts of a multipart body, one call per part */
+/* walks the fields of a body, one call per field: the pairs of a
+ * urlencoded body, the parts of a multipart one */
 typedef struct {
     u_char           *pos;
     u_char           *last;
     ngx_str_t         delimiter;
+    unsigned          multipart:1;
     unsigned          started:1;
     unsigned          done:1;
 } ngx_http_form_input_part_t;
@@ -75,13 +114,24 @@ static void *ngx_http_form_input_create_main_conf(ngx_conf_t *cf);
 static void *ngx_http_form_input_create_loc_conf(ngx_conf_t *cf);
 static char *ngx_http_form_input_merge_loc_conf(ngx_conf_t *cf, void *parent,
     void *child);
+static ngx_int_t ngx_http_form_input_add_variables(ngx_conf_t *cf);
+static ngx_int_t ngx_http_form_input_status_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_form_input_init(ngx_conf_t *cf);
 static ngx_int_t ngx_http_form_input_handler(ngx_http_request_t *r);
 static void ngx_http_form_input_post_read(ngx_http_request_t *r);
 static ngx_int_t ngx_http_form_input_arg(ngx_http_request_t *r, u_char *name,
     size_t len, ngx_str_t *value, ngx_flag_t multi);
 static ngx_int_t ngx_http_form_input_read_body(ngx_http_request_t *r,
-    ngx_str_t *body);
+    ngx_http_form_input_ctx_t *ctx, ngx_str_t *body);
+static ngx_uint_t ngx_http_form_input_scan(ngx_http_request_t *r,
+    ngx_http_form_input_ctx_t *ctx, ngx_str_t *body);
+static void ngx_http_form_input_walk(ngx_http_form_input_part_t *mp,
+    ngx_http_form_input_ctx_t *ctx, ngx_str_t *body);
+static ngx_int_t ngx_http_form_input_next(ngx_http_form_input_part_t *mp,
+    ngx_str_t *name, ngx_str_t *value);
+static ngx_int_t ngx_http_form_input_refuse(ngx_http_request_t *r,
+    ngx_uint_t status);
 static ngx_flag_t ngx_http_form_input_is_type(ngx_str_t *value,
     const char *type, size_t len);
 static ngx_int_t ngx_http_form_input_param(ngx_str_t *header,
@@ -98,9 +148,6 @@ static u_char *ngx_http_form_input_delimiter(
     ngx_http_form_input_part_t *mp, u_char *p);
 static ngx_int_t ngx_http_form_input_part(ngx_http_form_input_part_t *mp,
     ngx_str_t *name, ngx_str_t *content);
-static ngx_int_t ngx_http_form_input_multipart(ngx_http_request_t *r,
-    ngx_http_form_input_ctx_t *ctx, u_char *arg_name, size_t arg_len,
-    ngx_str_t *value, ngx_flag_t multi, ngx_array_t *array);
 
 
 static ngx_command_t ngx_http_form_input_commands[] = {
@@ -126,12 +173,40 @@ static ngx_command_t ngx_http_form_input_commands[] = {
       offsetof(ngx_http_form_input_loc_conf_t, multipart),
       NULL },
 
+    { ngx_string("form_input_strict"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_form_input_loc_conf_t, strict),
+      NULL },
+
+    { ngx_string("form_input_max_body_size"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_size_slot,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_form_input_loc_conf_t, max_body_size),
+      NULL },
+
+    { ngx_string("form_input_max_fields"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_num_slot,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_form_input_loc_conf_t, max_fields),
+      NULL },
+
+    { ngx_string("form_input_max_field_size"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_size_slot,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_form_input_loc_conf_t, max_field_size),
+      NULL },
+
       ngx_null_command
 };
 
 
 static ngx_http_module_t ngx_http_form_input_module_ctx = {
-    NULL,                                   /* preconfiguration */
+    ngx_http_form_input_add_variables,      /* preconfiguration */
     ngx_http_form_input_init,               /* postconfiguration */
 
     ngx_http_form_input_create_main_conf,   /* create main configuration */
@@ -187,6 +262,7 @@ ngx_http_set_form_input(ngx_http_request_t *r, ngx_str_t *res,
 
     if (!ctx->done) {
         dd("ctx not done");
+        ctx->status = NGX_HTTP_FORM_INPUT_NONE;
         return NGX_OK;
     }
 
@@ -230,6 +306,10 @@ ngx_http_set_form_input_multi(ngx_http_request_t *r, ngx_str_t *res,
 
     if (r->done || ctx == NULL || !ctx->done) {
         dd("no request body was parsed, handing out an empty array");
+
+        if (ctx != NULL) {
+            ctx->status = NGX_HTTP_FORM_INPUT_NONE;
+        }
 
         return ngx_http_form_input_empty_array(r, res);
     }
@@ -576,82 +656,186 @@ ngx_http_form_input_part(ngx_http_form_input_part_t *mp, ngx_str_t *name,
 }
 
 
-/* the multipart counterpart of the loop in ngx_http_form_input_arg.
- * the body and the delimiter come from the request context, where the
- * phase handler and ngx_http_form_input_read_body left them. */
+/* hand out the next field of a body, whatever the encoding.
+ *
+ * NGX_OK      name and value are filled in
+ * NGX_AGAIN   something that counts as a field but has no name to match:
+ *             a urlencoded pair without an equals sign, a multipart part
+ *             that is not a form field
+ * NGX_DONE    the end of the body
+ * NGX_ERROR   a multipart body that does not hold together
+ *
+ * a urlencoded body is split at every ampersand and a pair at its first
+ * equals sign.  empty pairs, as in "a=1&&b=2", are not fields at all */
 static ngx_int_t
-ngx_http_form_input_multipart(ngx_http_request_t *r,
-    ngx_http_form_input_ctx_t *ctx, u_char *arg_name, size_t arg_len,
-    ngx_str_t *value, ngx_flag_t multi, ngx_array_t *array)
+ngx_http_form_input_next(ngx_http_form_input_part_t *mp, ngx_str_t *name,
+    ngx_str_t *value)
 {
-    ngx_str_t                    name, content;
-    ngx_str_t                   *s;
-    ngx_int_t                    rc;
-    ngx_http_form_input_part_t   mp;
+    u_char      *p, *end, *eq;
 
-    mp.pos = ctx->body.data;
-    mp.last = ctx->body.data + ctx->body.len;
-    mp.delimiter = ctx->delimiter;
-    mp.started = 0;
-    mp.done = 0;
-
-    for ( ;; ) {
-        rc = ngx_http_form_input_part(&mp, &name, &content);
-
-        if (rc == NGX_AGAIN) {
-            continue;
-        }
-
-        if (rc == NGX_ERROR) {
-            ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
-                          "form-input: the multipart body does not hold "
-                          "together, fields after the fault are not read");
-
-            return NGX_OK;
-        }
-
-        if (rc == NGX_DONE) {
-            return NGX_OK;
-        }
-
-        if (name.len != arg_len
-            || ngx_strncasecmp(name.data, arg_name, arg_len) != 0)
-        {
-            continue;
-        }
-
-        dd("multipart field: %.*s", (int) content.len, content.data);
-
-        if (!multi) {
-            *value = content;
-
-            return NGX_OK;
-        }
-
-        s = ngx_array_push(array);
-        if (s == NULL) {
-            return NGX_ERROR;
-        }
-
-        *s = content;
+    if (mp->multipart) {
+        return ngx_http_form_input_part(mp, name, value);
     }
+
+    p = mp->pos;
+
+    while (p < mp->last && *p == '&') {
+        p++;
+    }
+
+    if (p == mp->last) {
+        mp->pos = p;
+        return NGX_DONE;
+    }
+
+    end = ngx_strlchr(p, mp->last, '&');
+
+    if (end == NULL) {
+        end = mp->last;
+    }
+
+    mp->pos = end;
+
+    eq = ngx_strlchr(p, end, '=');
+
+    if (eq == NULL) {
+        dd("a pair without a value");
+        return NGX_AGAIN;
+    }
+
+    name->data = p;
+    name->len = eq - p;
+
+    value->data = eq + 1;
+    value->len = end - eq - 1;
+
+    return NGX_OK;
 }
 
 
-/* fork from ngx_http_arg.
- * read argument(s) with name arg_name and length arg_len into value variable,
- * if multi flag is set, multi arguments with name arg_name will be read and
- * stored in an ngx_array_t struct, this can be operated by directives in
- * array-var-nginx-module */
+static void
+ngx_http_form_input_walk(ngx_http_form_input_part_t *mp,
+    ngx_http_form_input_ctx_t *ctx, ngx_str_t *body)
+{
+    /* an empty body may come without any data pointer at all */
+
+    mp->pos = body->data;
+    mp->last = body->len ? body->data + body->len : body->data;
+    mp->delimiter = ctx->delimiter;
+    mp->multipart = ctx->multipart;
+    mp->started = 0;
+    mp->done = 0;
+}
+
+
+/* look at the body as a whole, once per request, before any field is
+ * handed out.  the answer is the same whichever field a directive asks
+ * for: a limit that was crossed, a fault in the encoding, or nothing.
+ *
+ * the walk stops at the first field over form_input_max_fields, so the
+ * work a client can cause here is bounded by that and not by the body */
+static ngx_uint_t
+ngx_http_form_input_scan(ngx_http_request_t *r,
+    ngx_http_form_input_ctx_t *ctx, ngx_str_t *body)
+{
+    u_char                          *p, *last;
+    ngx_int_t                        rc;
+    ngx_uint_t                       n, fault;
+    ngx_str_t                        name, value;
+    ngx_http_form_input_part_t       mp;
+    ngx_http_form_input_loc_conf_t  *flcf;
+
+    flcf = ngx_http_get_module_loc_conf(r, ngx_http_form_input_module);
+
+    fault = NGX_HTTP_FORM_INPUT_OK;
+
+    if (!ctx->multipart && body->len) {
+
+        /* a percent sign starts an escape of exactly two hex digits.
+         * anything else is a body a decoder has to guess about, and
+         * decoders guess differently */
+
+        last = body->data + body->len;
+
+        for (p = body->data; p < last; p++) {
+            if (*p != '%') {
+                continue;
+            }
+
+            if (last - p < 3
+                || !ngx_http_form_input_hex(p[1])
+                || !ngx_http_form_input_hex(p[2]))
+            {
+                fault = NGX_HTTP_FORM_INPUT_BAD_ENCODING;
+                break;
+            }
+
+            p += 2;
+        }
+    }
+
+    ngx_http_form_input_walk(&mp, ctx, body);
+
+    for (n = 0; /* void */; n++) {
+        rc = ngx_http_form_input_next(&mp, &name, &value);
+
+        if (rc == NGX_DONE) {
+
+            /* a multipart body without a single delimiter has no parts
+             * at all, which RFC 2046 does not allow */
+
+            if (mp.multipart && !mp.started) {
+                fault = NGX_HTTP_FORM_INPUT_BAD_MULTIPART;
+            }
+
+            break;
+        }
+
+        if (rc == NGX_ERROR) {
+            fault = NGX_HTTP_FORM_INPUT_BAD_MULTIPART;
+            break;
+        }
+
+        if (flcf->max_fields > 0 && n >= (ngx_uint_t) flcf->max_fields) {
+            ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                          "form-input: the request body has more than %i "
+                          "fields, none of them is read", flcf->max_fields);
+
+            return NGX_HTTP_FORM_INPUT_TOO_MANY_FIELDS;
+        }
+    }
+
+    if (fault == NGX_HTTP_FORM_INPUT_BAD_MULTIPART) {
+        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                      "form-input: the multipart body does not hold "
+                      "together, fields after the fault are not read");
+
+    } else if (fault == NGX_HTTP_FORM_INPUT_BAD_ENCODING) {
+        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                      "form-input: the request body carries a broken "
+                      "percent escape");
+    }
+
+    return fault;
+}
+
+
+/* read the field arg_name out of the body into value.  with multi set
+ * every occurrence goes into an ngx_array_t, which the directives of
+ * array-var-nginx-module can work with; without it the first one wins.
+ * either way ctx->status says afterwards what came of it */
 static ngx_int_t
 ngx_http_form_input_arg(ngx_http_request_t *r, u_char *arg_name, size_t arg_len,
     ngx_str_t *value, ngx_flag_t multi)
 {
-    u_char                      *p, *v, *last, *buf;
-    ngx_array_t                 *array = NULL;
-    ngx_str_t                   *s;
-    ngx_str_t                    body;
-    ngx_http_form_input_ctx_t   *ctx;
+    ngx_int_t                        rc;
+    ngx_uint_t                       found, filled, too_long, status;
+    ngx_array_t                     *array = NULL;
+    ngx_str_t                       *s;
+    ngx_str_t                        body, name, content;
+    ngx_http_form_input_ctx_t       *ctx;
+    ngx_http_form_input_part_t       mp;
+    ngx_http_form_input_loc_conf_t  *flcf;
 
     if (multi) {
         array = ngx_array_create(r->pool, 1, sizeof(ngx_str_t));
@@ -665,72 +849,133 @@ ngx_http_form_input_arg(ngx_http_request_t *r, u_char *arg_name, size_t arg_len,
         ngx_str_set(value, "");
     }
 
-    if (arg_len == 0) {
-        dd("empty field name");
-        return NGX_OK;
-    }
+    ctx = ngx_http_get_module_ctx(r, ngx_http_form_input_module);
+    flcf = ngx_http_get_module_loc_conf(r, ngx_http_form_input_module);
 
-    if (ngx_http_form_input_read_body(r, &body) != NGX_OK) {
+    if (ngx_http_form_input_read_body(r, ctx, &body) != NGX_OK) {
         return NGX_ERROR;
     }
 
-    if (body.len == 0) {
+    status = ctx->body_status;
+
+    /* a limit refuses the whole body, and strict mode refuses a body
+     * that does not parse cleanly from its start to its end */
+
+    if (status == NGX_HTTP_FORM_INPUT_TOO_LARGE
+        || status == NGX_HTTP_FORM_INPUT_TOO_MANY_FIELDS
+        || (status != NGX_HTTP_FORM_INPUT_OK && flcf->strict))
+    {
+        ctx->status = status;
         return NGX_OK;
     }
 
-    ctx = ngx_http_get_module_ctx(r, ngx_http_form_input_module);
+    found = 0;
+    filled = 0;
+    too_long = 0;
 
-    if (ctx != NULL && ctx->multipart) {
-        return ngx_http_form_input_multipart(r, ctx, arg_name, arg_len,
-                                             value, multi, array);
+    if (arg_len == 0) {
+        dd("empty field name");
+        body.len = 0;
     }
 
-    buf = body.data;
-    last = body.data + body.len;
+    ngx_http_form_input_walk(&mp, ctx, &body);
 
-    for (p = buf; p < last; p++) {
-        /* we need '=' after name, so drop one char from last */
+    while (body.len) {
+        rc = ngx_http_form_input_next(&mp, &name, &content);
 
-        p = ngx_strlcasestrn(p, last - 1, arg_name, arg_len - 1);
-        if (p == NULL) {
-            return NGX_OK;
+        if (rc == NGX_AGAIN) {
+            continue;
         }
 
-        dd("found argument name, offset: %d", (int) (p - buf));
+        if (rc != NGX_OK) {
 
-        if ((p == buf || *(p - 1) == '&') && *(p + arg_len) == '=') {
-            v = p + arg_len + 1;
-            dd("v = %d...", (int) (v - buf));
+            /* the end, or a multipart fault the scan above has already
+             * reported.  the fields in front of it stand */
 
-            dd("buf now (len %d): %.*s",
-               (int) (last - v), (int) (last - v), v);
-
-            p = ngx_strlchr(v, last, '&');
-            if (p == NULL) {
-                dd("& not found, pointing it to last...");
-                p = last;
-
-            } else {
-                dd("found &, pointing it to %d...", (int) (p - buf));
-            }
-
-            if (multi) {
-                s = ngx_array_push(array);
-                if (s == NULL) {
-                    return NGX_ERROR;
-                }
-                s->data = v;
-                s->len = p - v;
-                dd("array var:%.*s", (int) s->len, s->data);
-
-            } else {
-                value->data = v;
-                value->len = p - v;
-                dd("value: [%.*s]", (int) value->len, value->data);
-                return NGX_OK;
-            }
+            break;
         }
+
+        if (name.len != arg_len
+            || ngx_strncasecmp(name.data, arg_name, arg_len) != 0)
+        {
+            continue;
+        }
+
+        dd("field: %.*s", (int) content.len, content.data);
+
+        found++;
+
+        if (!multi && found > 1) {
+            dd("the field is sent more than once");
+            break;
+        }
+
+        if (flcf->max_field_size > 0 && content.len > flcf->max_field_size) {
+            too_long = 1;
+
+            /* strict mode still has to learn whether a second
+             * occurrence follows, because that one decides */
+
+            if (multi || !flcf->strict) {
+                break;
+            }
+
+            continue;
+        }
+
+        if (content.len) {
+            filled = 1;
+        }
+
+        if (!multi) {
+            *value = content;
+
+            /* the first occurrence wins, and only strict mode goes on to
+             * look for a second one */
+
+            if (!flcf->strict) {
+                break;
+            }
+
+            continue;
+        }
+
+        s = ngx_array_push(array);
+        if (s == NULL) {
+            return NGX_ERROR;
+        }
+
+        *s = content;
     }
+
+    if (!multi && found > 1) {
+        ngx_str_set(value, "");
+        status = NGX_HTTP_FORM_INPUT_DUPLICATE;
+
+    } else if (too_long) {
+        if (multi) {
+            array->nelts = 0;
+
+        } else {
+            ngx_str_set(value, "");
+        }
+
+        status = NGX_HTTP_FORM_INPUT_FIELD_TOO_LONG;
+
+    } else if (status != NGX_HTTP_FORM_INPUT_OK) {
+
+        /* a fault in a body that is read without strict mode.  the value
+         * is handed out as it always was, the status says the body it
+         * came from is broken */
+
+    } else if (found == 0) {
+        status = NGX_HTTP_FORM_INPUT_MISSING;
+
+    } else if (!filled) {
+        status = NGX_HTTP_FORM_INPUT_EMPTY;
+    }
+
+    ctx->status = status;
 
     return NGX_OK;
 }
@@ -743,19 +988,18 @@ ngx_http_form_input_arg(ngx_http_request_t *r, u_char *arg_name, size_t arg_len,
  * else is assembled once and kept in the module context, because this
  * runs once per set_form_input directive and not once per request. */
 static ngx_int_t
-ngx_http_form_input_read_body(ngx_http_request_t *r, ngx_str_t *body)
+ngx_http_form_input_read_body(ngx_http_request_t *r,
+    ngx_http_form_input_ctx_t *ctx, ngx_str_t *body)
 {
-    u_char                       *p;
-    size_t                        len, size;
-    ssize_t                       n;
-    off_t                         total;
-    ngx_buf_t                    *b;
-    ngx_chain_t                  *cl;
-    ngx_http_form_input_ctx_t    *ctx;
+    u_char                          *p;
+    size_t                           len, size;
+    ssize_t                          n;
+    off_t                            total;
+    ngx_buf_t                       *b;
+    ngx_chain_t                     *cl;
+    ngx_http_form_input_loc_conf_t  *flcf;
 
-    ctx = ngx_http_get_module_ctx(r, ngx_http_form_input_module);
-
-    if (ctx != NULL && ctx->body_read) {
+    if (ctx->body_read) {
         *body = ctx->body;
         return NGX_OK;
     }
@@ -773,6 +1017,27 @@ ngx_http_form_input_read_body(ngx_http_request_t *r, ngx_str_t *body)
         b = cl->buf;
 
         total += b->in_file ? b->file_last - b->file_pos : b->last - b->pos;
+    }
+
+    /* a body that arrived without a Content-Length, chunked, can only
+     * be measured here.  nginx has it in a temporary file by now, beyond
+     * client_body_buffer_size, and the point of the limit is that it is
+     * not copied back into memory */
+
+    flcf = ngx_http_get_module_loc_conf(r, ngx_http_form_input_module);
+
+    if (flcf->max_body_size > 0
+        && (total < 0 || (uint64_t) total > (uint64_t) flcf->max_body_size))
+    {
+        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                      "form-input: request body of %O bytes exceeds "
+                      "form_input_max_body_size, its fields are not read",
+                      total);
+
+        ctx->body_status = NGX_HTTP_FORM_INPUT_TOO_LARGE;
+        ctx->body_read = 1;
+
+        return NGX_OK;
     }
 
     /* off_t is wider than size_t on 32 bit platforms */
@@ -854,10 +1119,9 @@ ngx_http_form_input_read_body(ngx_http_request_t *r, ngx_str_t *body)
 
 done:
 
-    if (ctx != NULL) {
-        ctx->body = *body;
-        ctx->body_read = 1;
-    }
+    ctx->body = *body;
+    ctx->body_read = 1;
+    ctx->body_status = ngx_http_form_input_scan(r, ctx, body);
 
     return NGX_OK;
 }
@@ -1132,6 +1396,47 @@ ngx_http_set_form_input_conf_handler(ngx_conf_t *cf, ngx_command_t *cmd,
 }
 
 
+static ngx_int_t
+ngx_http_form_input_add_variables(ngx_conf_t *cf)
+{
+    ngx_http_variable_t     *var;
+    ngx_str_t                name = ngx_string("form_input_status");
+
+    /* not cacheable: every directive leaves its own answer behind, and
+     * "set $x $form_input_status" after each of them has to see it */
+
+    var = ngx_http_add_variable(cf, &name, NGX_HTTP_VAR_NOCACHEABLE);
+    if (var == NULL) {
+        return NGX_ERROR;
+    }
+
+    var->get_handler = ngx_http_form_input_status_variable;
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_form_input_status_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_uint_t                     status;
+    ngx_http_form_input_ctx_t     *ctx;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_form_input_module);
+
+    status = ctx != NULL ? ctx->status : NGX_HTTP_FORM_INPUT_NONE;
+
+    v->len = ngx_http_form_input_status_names[status].len;
+    v->data = ngx_http_form_input_status_names[status].data;
+    v->valid = 1;
+    v->no_cacheable = 0;
+    v->not_found = 0;
+
+    return NGX_OK;
+}
+
+
 /* register a new rewrite phase handler */
 static ngx_int_t
 ngx_http_form_input_init(ngx_conf_t *cf)
@@ -1233,12 +1538,37 @@ ngx_http_form_input_handler(ngx_http_request_t *r)
                                               form_multipart_type_len))
     {
         dd("content type is multipart/form-data");
+        multipart = 1;
+
+    } else {
+        dd("not a form body this module reads");
+
+        return NGX_DECLINED;
+    }
+
+    /* a body that announces its size up front and is over the limit is
+     * not read at all.  it stays where it is, for whatever handles the
+     * request to read or discard as it would without this module */
+
+    if (flcf->max_body_size > 0
+        && r->headers_in.content_length_n > (off_t) flcf->max_body_size)
+    {
+        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                      "form-input: request body of %O bytes exceeds "
+                      "form_input_max_body_size, its fields are not read",
+                      r->headers_in.content_length_n);
+
+        return ngx_http_form_input_refuse(r, NGX_HTTP_FORM_INPUT_TOO_LARGE);
+    }
+
+    if (multipart) {
 
         if (ngx_http_form_input_boundary(&value, &boundary) != NGX_OK) {
             ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
                           "form-input: no usable boundary in \"%V\"", &value);
 
-            return NGX_DECLINED;
+            return ngx_http_form_input_refuse(r,
+                                          NGX_HTTP_FORM_INPUT_BAD_MULTIPART);
         }
 
         /* RFC 2046 makes the line break part of the delimiter, so build
@@ -1257,13 +1587,6 @@ ngx_http_form_input_handler(ngx_http_request_t *r)
         delimiter.data[2] = '-';
         delimiter.data[3] = '-';
         ngx_memcpy(delimiter.data + 4, boundary.data, boundary.len);
-
-        multipart = 1;
-
-    } else {
-        dd("not a form body this module reads");
-
-        return NGX_DECLINED;
     }
 
     dd("create new ctx");
@@ -1277,6 +1600,8 @@ ngx_http_form_input_handler(ngx_http_request_t *r)
      *      ctx->done = 0;
      *      ctx->waiting_more_body = 0;
      *      ctx->body_read = 0;
+     *      ctx->body_status = NGX_HTTP_FORM_INPUT_NONE;
+     *      ctx->status = NGX_HTTP_FORM_INPUT_NONE;
      *      ctx->body = { 0, NULL };
      */
 
@@ -1302,6 +1627,30 @@ ngx_http_form_input_handler(ngx_http_request_t *r)
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "http form_input has read the request body in one run");
+
+    return NGX_DECLINED;
+}
+
+
+/* leave a context behind that says why the body was not read, so the
+ * directives and $form_input_status can tell the client's mistake from a
+ * request this module never looked at */
+static ngx_int_t
+ngx_http_form_input_refuse(ngx_http_request_t *r, ngx_uint_t status)
+{
+    ngx_http_form_input_ctx_t     *ctx;
+
+    ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_form_input_ctx_t));
+    if (ctx == NULL) {
+        return NGX_ERROR;
+    }
+
+    ctx->done = 1;
+    ctx->body_read = 1;
+    ctx->body_status = status;
+    ctx->status = status;
+
+    ngx_http_set_ctx(r, ctx, ngx_http_form_input_module);
 
     return NGX_DECLINED;
 }
@@ -1364,6 +1713,10 @@ ngx_http_form_input_create_loc_conf(ngx_conf_t *cf)
 
     flcf->used = NGX_CONF_UNSET;
     flcf->multipart = NGX_CONF_UNSET;
+    flcf->strict = NGX_CONF_UNSET;
+    flcf->max_body_size = NGX_CONF_UNSET_SIZE;
+    flcf->max_field_size = NGX_CONF_UNSET_SIZE;
+    flcf->max_fields = NGX_CONF_UNSET;
 
     return flcf;
 }
@@ -1388,6 +1741,14 @@ ngx_http_form_input_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
      * it inherits the ordinary way and can be set for a whole server */
 
     ngx_conf_merge_value(conf->multipart, prev->multipart, 0);
+
+    /* every limit is off unless a configuration sets it, so one that
+     * predates them reads the bodies it always read */
+
+    ngx_conf_merge_value(conf->strict, prev->strict, 0);
+    ngx_conf_merge_size_value(conf->max_body_size, prev->max_body_size, 0);
+    ngx_conf_merge_size_value(conf->max_field_size, prev->max_field_size, 0);
+    ngx_conf_merge_value(conf->max_fields, prev->max_fields, 0);
 
     return NGX_CONF_OK;
 }

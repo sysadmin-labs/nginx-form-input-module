@@ -4,6 +4,60 @@ Newest first.  Dates are release dates.
 
 ## Unreleased
 
+### Added
+
+- Three limits, each off by default and set per `http`, `server` or
+  `location`: `form_input_max_body_size`, `form_input_max_fields` and
+  `form_input_max_field_size`.  Until now nothing but
+  `client_max_body_size` bounded what the module read, and nothing at all
+  bounded a single field.  A body over the first two is refused as a
+  whole, a value over the third leaves its own variable empty and nothing
+  else.  Off by default because any finite default would have turned a
+  body that works today into empty variables on upgrade.
+- The body limit keeps the body out of memory, not only out of the
+  variables.  A body that announces its size in `Content-Length` and is
+  over it is not read at all and stays for the content handler, so a
+  `proxy_pass` streams it as usual.  A chunked one is measured once nginx
+  has it, by then in a temporary file, and is not copied back.  Measured
+  at the allocator with the debug log in the new `t/memory.t`: a body of
+  2000005 bytes behind `client_body_buffer_size 16k` makes one allocation
+  of exactly 2000005 bytes without the limit; with `64k` the largest
+  allocation of the request is 14848 bytes, or 16384 for the chunked
+  body, which is nginx's own buffer.
+- `$form_input_status`, which says what the last directive came to:
+  `none`, `ok`, `empty`, `missing`, `too_large`, `too_many_fields`,
+  `field_too_long`, `bad_encoding`, `bad_multipart` or `duplicate`.  An
+  empty variable used to stand for all of them at once.  Every directive
+  overwrites it, so `set $x $form_input_status` behind each one keeps the
+  answer per field.
+- `form_input_strict`.  With it a body with a fault hands out nothing,
+  where it otherwise keeps handing out what it always did, and
+  `set_form_input` refuses a field that is sent more than once instead of
+  taking the first.  That closes the case the README warns about, where
+  `DATA=a&data=b` showed this module `a` and an application `b`.
+- The body is now looked at once per request before any field is handed
+  out: the fields are counted, a urlencoded body is checked for broken
+  percent escapes and a multipart body is walked to its end.  That is what
+  makes a status the same whichever field a directive asks for.  A broken
+  multipart body is now logged once per request rather than once per
+  directive, and a multipart body without a single delimiter, which used
+  to say nothing at all, is logged as well.
+- Repeated fields have one documented meaning for both encodings, and
+  `t/repeated.t` runs every case once urlencoded and once as multipart:
+  the first occurrence wins, an empty one included, names match without
+  regard to case, and `set_form_input_multi` keeps every occurrence in
+  the order it was sent.  Both encodings now go through the same field
+  walk, so they cannot drift apart again.
+- 239 new checks in `t/status.t`, `t/limits.t`, `t/strict.t`,
+  `t/repeated.t` and `t/memory.t`, among them a body in a temporary file,
+  chunked bodies and multipart for every limit.  Each guard was taken out
+  of the module once to see the tests go red: the chunked limit, the
+  `Content-Length` limit, the field count, the field size, both halves
+  of strict mode, the escape check and the check for a body without a
+  delimiter.  Every one of those eight was caught.  The `Content-Length`
+  one needs `t/memory.t` to show: without it the body is still refused,
+  only after nginx read it, so the answer alone does not change.
+
 ### Fixed
 
 - CI: the Test::Nginx cache is now keyed by the Perl build, not just by
